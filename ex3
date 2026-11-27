@@ -1,0 +1,6 @@
+VALUE   WORD -7
+SPACE   RESW 2
+COUNT   ADD  VALUE
+        JGT  COUNT
+        RSUB
+        END
