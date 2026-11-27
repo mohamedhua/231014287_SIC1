@@ -1,0 +1,9 @@
+. A relay routine with a forward reference and a single-byte gap.
+RELAY   START 120
+PAYLOAD BYTE  X'7a'
+BEGIN   CLEAR T
+        LDCH  PAYLOAD
+        JSUB  EXIT
+SLOT    RESB  1
+EXIT    RSUB
+        END   BEGIN
