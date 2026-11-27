@@ -1,0 +1,32 @@
+# Mohamed SIC Filter
+
+This Python command translates SIC assembly into caret-delimited Header, Text, and End records. Codex wrote this implementation for Python 3.10 or newer. It uses only the standard library.
+
+## Run
+
+From the repository root, run these commands in PowerShell.
+
+```powershell
+py -3 sic_filter.py --input samples/relay.sic --output relay.obj
+Get-Content -Raw samples/tally.sic | py -3 sic_filter.py
+py -3 -m unittest discover -s verification -v
+```
+
+Omit `--input` to read UTF-8 assembly from standard input. Omit `--output` to print the object program to standard output. Use `python3` in place of `py -3` on macOS and Linux. A failed assembly reports its source and line and leaves any existing object file intact.
+
+## Source and translation
+
+Write labels at the left margin. Labels start with an ASCII letter and can contain ASCII letters and digits. Use a leading period for comments. A period after whitespace also starts a comment outside of a quoted constant. Names and operations are case-insensitive.
+
+The first pass measures each source row and builds a symbol map. The second pass walks the parsed rows again, resolves addresses, and yields initialized bytes to the Text record writer. The writer limits each Text record to 30 bytes and starts a new one across reserved storage.
+
+- `START` sets a hexadecimal origin. Without it, the origin is zero.
+- `END` can select an entry label. The default is the first executable instruction, or the origin if the listing contains only data.
+- `BYTE` accepts ASCII or hexadecimal constants. `WORD` accepts signed 24-bit decimal values. `RESB` and `RESW` reserve uninitialized space.
+- Memory operands accept an optional `,X` suffix. `CLEAR` takes one register and assembles to two bytes. `RSUB` takes no operand.
+
+| Source | Expected result |
+| --- | --- |
+| [Relay](samples/relay.sic) | [Records for forward references, CLEAR, and a storage gap](samples/relay.records) |
+| [Tally](samples/tally.sic) | [Records for a zero origin and default entry](samples/tally.records) |
+| [Bad word](samples/bad-word.sic) | Signed 24-bit overflow on line 2 |
