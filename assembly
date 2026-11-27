@@ -1,0 +1,174 @@
+"""Measure the listing, then replay it to generate object records."""
+
+import re
+from collections.abc import Iterator
+from dataclasses import dataclass
+
+from .listing import DATA, INSTRUCTIONS, MEMORY_OPS, RESERVATIONS, SYMBOL, BadSource, Row, rows
+
+
+ADDRESS_LIMIT = 0x8000
+TEXT_CAPACITY = 30
+INDEXED_OPERAND = re.compile(rf"({SYMBOL})(?:\s*,\s*([Xx]))?")
+REGISTER_CODES = {"A": 0, "X": 1, "L": 2, "B": 3, "S": 4, "T": 5, "F": 6, "PC": 8, "SW": 9}
+
+
+def numeric_value(row: Row, base: int) -> int:
+    pattern = r"[0-9A-Fa-f]+" if base == 16 else r"[+-]?[0-9]+"
+    if not re.fullmatch(pattern, row.argument):
+        raise row.error(f"invalid numeric operand for {row.command}")
+    try:
+        return int(row.argument, base)
+    except ValueError:
+        raise row.error("numeric operand is too large") from None
+
+
+def static_bytes(row: Row) -> bytes:
+    if row.command == "WORD":
+        value = numeric_value(row, 10)
+        if not -(1 << 23) <= value < (1 << 23):
+            raise row.error("WORD must fit in a signed 24-bit value")
+        return value.to_bytes(3, "big", signed=True)
+    literal = re.fullmatch(r"([XxCc])'([^']+)'", row.argument)
+    if literal is None:
+        raise row.error("BYTE requires C'text' or X'hex' with a nonempty value")
+    kind, body = literal.groups()
+    if kind in "Cc":
+        if not body.isascii():
+            raise row.error("BYTE text must be ASCII")
+        return body.encode("ascii")
+    if len(body) % 2 or not re.fullmatch(r"[0-9A-Fa-f]+", body):
+        raise row.error("BYTE hex must have an even number of hexadecimal digits")
+    return bytes.fromhex(body)
+
+
+def width(row: Row) -> int:
+    if row.command in RESERVATIONS:
+        count = numeric_value(row, 10)
+        if count < 0:
+            raise row.error(f"{row.command} cannot reserve a negative count")
+        return count if row.command == "RESB" else count * 3
+    if row.command in DATA:
+        return len(static_bytes(row))
+    return 2 if row.command == "CLEAR" else 3
+
+
+@dataclass(frozen=True)
+class AddressMap:
+    title: str
+    base: int
+    size: int
+    labels: dict[str, int]
+    entry: int
+
+
+def resolve(row: Row, label: str, labels: dict[str, int]) -> int:
+    try:
+        return labels[label.upper()]
+    except KeyError:
+        raise row.error(f"unknown symbol {label!r}") from None
+
+
+def map_addresses(listing: tuple[Row, ...]) -> AddressMap:
+    title = ""
+    base = cursor = 0
+    labels: dict[str, int] = {}
+    first_code = None
+    end = None
+    for index, row in enumerate(listing):
+        command = row.command
+        if end is not None:
+            raise row.error("content follows END")
+        if command == "START":
+            if index > 0:
+                raise row.error("START must appear first")
+            if len(row.label) > 6:
+                raise row.error("program name exceeds six characters")
+            title = row.label
+            base = cursor = numeric_value(row, 16)
+            if base >= ADDRESS_LIMIT:
+                raise row.error("origin exceeds 7FFF")
+        if row.label:
+            if row.label in labels:
+                raise row.error(f"duplicate symbol {row.label!r}")
+            if cursor >= ADDRESS_LIMIT:
+                raise row.error(f"symbol {row.label!r} is outside SIC memory")
+            labels[row.label] = cursor
+        if command == "END":
+            end = row
+        elif command != "START":
+            if first_code is None and command in INSTRUCTIONS:
+                first_code = cursor
+            cursor += width(row)
+            if cursor > ADDRESS_LIMIT:
+                raise row.error(f"{command} exceeds the last address 7FFF")
+    if end is None:
+        raise BadSource(listing[-1].line if listing else 1, "END is required")
+    entry = base if first_code is None else first_code
+    if end.argument:
+        if not re.fullmatch(SYMBOL, end.argument):
+            raise end.error("END expects an entry label")
+        entry = resolve(end, end.argument, labels)
+    return AddressMap(title, base, cursor - base, labels, entry)
+
+
+def encode(row: Row, labels: dict[str, int]) -> bytes:
+    command = row.command
+    if command in DATA:
+        return static_bytes(row)
+    if command == "RSUB":
+        if row.argument:
+            raise row.error("RSUB cannot have an operand")
+        return b"\x4c\x00\x00"
+    if command == "CLEAR":
+        if not row.argument.isascii() or row.argument.upper() not in REGISTER_CODES:
+            raise row.error("CLEAR requires a register")
+        return bytes((0xB4, REGISTER_CODES[row.argument.upper()] * 16))
+    operand = INDEXED_OPERAND.fullmatch(row.argument)
+    if operand is None:
+        raise row.error(f"{command} requires a symbol, optionally followed by ,X")
+    symbol, index = operand.groups()
+    address = resolve(row, symbol, labels)
+    opcode_and_address = (MEMORY_OPS[command] << 16) | address
+    if index:
+        opcode_and_address |= 1 << 15
+    return opcode_and_address.to_bytes(3, "big")
+
+
+def initialized_groups(listing: tuple[Row, ...], addresses: AddressMap) -> Iterator[tuple[int, bytes]]:
+    cursor = addresses.base
+    for row in listing:
+        if row.command in {"START", "END"}:
+            continue
+        if row.command in RESERVATIONS:
+            cursor += width(row)
+            continue
+        data = encode(row, addresses.labels)
+        for offset in range(0, len(data), TEXT_CAPACITY):
+            yield cursor + offset, data[offset:offset + TEXT_CAPACITY]
+        cursor += len(data)
+
+
+def pack_text(groups: Iterator[tuple[int, bytes]]) -> Iterator[str]:
+    start = 0
+    count = 0
+    codes: list[str] = []
+    for address, payload in groups:
+        if codes and (address != start + count or count + len(payload) > TEXT_CAPACITY):
+            yield f"T^{start:06X}^{count:02X}^" + "^".join(codes)
+            codes.clear()
+            count = 0
+        if not codes:
+            start = address
+        codes.append(payload.hex().upper())
+        count += len(payload)
+    if codes:
+        yield f"T^{start:06X}^{count:02X}^" + "^".join(codes)
+
+
+def object_text(source: str) -> str:
+    listing = tuple(rows(source))
+    addresses = map_addresses(listing)
+    header = f"H^{addresses.title:<6}^{addresses.base:06X}^{addresses.size:06X}"
+    text = pack_text(initialized_groups(listing, addresses))
+    return "\n".join((header, *text, f"E^{addresses.entry:06X}", ""))
